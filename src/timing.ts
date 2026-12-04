@@ -5,29 +5,31 @@
  * OpenCode's Solid JSX preload. The rendering lives in `tui.tsx`.
  *
  * Metrics (per session):
- *   - api      total assistant inference time = sum of (time.completed - time.created)
- *              over every completed assistant message.
- *   - wall     span from the first to the last message timestamp (includes the time
- *              you spend reading/typing between turns), so api is a fraction of it.
+ *   - api      total assistant-step time = sum of (time.completed - time.created)
+ *              over every completed assistant message. This includes tool execution.
+ *   - wall     span from the first to the last user/assistant timestamp (includes
+ *              the time you spend reading/typing between steps).
  *   - apiPct   api's share of wall-clock, clamped to 0–100 for the gauge/percent.
- *   - turns    number of completed assistant messages, plus the average duration.
- *   - slowest  the single slowest assistant message.
- *   - durations per-turn durations, fed to the sparkline.
- *   - tokensIn / tokensOut  totals over the same completed turns: what the model
+ *   - turns    number of completed assistant steps, plus the average duration.
+ *   - slowest  the single slowest assistant step.
+ *   - durations per-step durations, fed to the sparkline.
+ *   - tokensIn / tokensOut  totals over the same completed steps: what the model
  *              read (input + cache read/write) vs generated (output + reasoning).
- *   - avgTps   session-average generation speed: tokensOut over api time.
- *   - lastTps  the most recent turn's tokens/s.
- *   - tpsPerTurn per-turn tokens/s, fed to the speed sparkline.
+ *   - avgTps   session-average generation speed: tokensOut over assistant-step time.
+ *   - lastTps  the most recent step's tokens/s.
+ *   - tpsPerTurn per-step tokens/s, fed to the speed sparkline.
  *
  * Idle time: nothing here reads the clock — every value derives from message
  * timestamps, so idling between turns or leaving a session open moves only
  * wall (and therefore apiPct), which exist precisely to show that contrast.
- * The one leak is *inside* a turn: (completed - created) includes tool
+ * The one leak is *inside* a step: (completed - created) includes tool
  * execution and any wait on the user (permission prompts, questions), which
- * inflates api/avg/slowest and deflates tok/s for that turn. Message-level
+ * inflates api/avg/slowest and deflates tok/s for that step. Message-level
  * timestamps cannot separate it; part-level timing is not in the TUI state.
+ * V2 control records such as idle markers and model switches are not activity
+ * and are excluded from the wall-clock span.
  */
-import type { Message } from "@opencode-ai/sdk/v2"
+import type { SessionMessageInfo } from "@opencode/client"
 
 // Narrower than the simple-mode rows so the "api/wall" label + gauge + percent
 // fit one sidebar line without wrapping.
@@ -101,24 +103,28 @@ export const EMPTY: Timing = {
 // Token counts can be absent on old/partial records despite the SDK type.
 const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0)
 
-export function computeTiming(messages: ReadonlyArray<Message>): Timing {
+export function computeTiming(messages: ReadonlyArray<SessionMessageInfo>): Timing {
   let apiMs = 0
   let slowestMs = 0
   let minTs = Number.POSITIVE_INFINITY
-  let maxTs = 0
+  let maxTs = Number.NEGATIVE_INFINITY
   let tokensIn = 0
   let tokensOut = 0
   const durations: number[] = []
   const tpsPerTurn: number[] = []
 
   for (const msg of messages) {
-    const created = msg.time?.created
+    // Only user and assistant messages define conversation activity. V2 also
+    // stores idle, switch, shell, and other control records.
+    if (msg.type !== "assistant" && msg.type !== "user") continue
+
+    const created = msg.time.created
     if (typeof created === "number") {
       if (created < minTs) minTs = created
       if (created > maxTs) maxTs = created
     }
-    if (msg.role === "assistant") {
-      const completed = msg.time?.completed
+    if (msg.type === "assistant") {
+      const completed = msg.time.completed
       if (typeof completed === "number") {
         if (completed > maxTs) maxTs = completed
         const dur = completed - (typeof created === "number" ? created : completed)
@@ -145,7 +151,7 @@ export function computeTiming(messages: ReadonlyArray<Message>): Timing {
     turns,
     avgMs: apiMs / turns,
     slowestMs,
-    // Summed per-turn inference vs a single wall span: overlapping/retried
+    // Summed assistant-step time vs a single wall span: overlapping/retried
     // assistant records or clock skew can push the ratio past 100%, so clamp it
     // (the gauge bar clamps too) to keep the percent honest.
     apiPct: wallMs > 0 ? Math.min(100, Math.round((apiMs / wallMs) * 100)) : 0,

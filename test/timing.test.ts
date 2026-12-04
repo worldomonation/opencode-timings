@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import type { Message } from "@opencode-ai/sdk/v2"
+import type { SessionMessageInfo } from "@opencode/client"
 import {
   bar,
   buildRows,
@@ -16,13 +16,17 @@ import {
   type Timing,
 } from "../src/timing.ts"
 
-// computeTiming only reads role, time.{created,completed}, and tokens; build
-// minimal message-shaped objects rather than full SDK Message instances.
+// computeTiming only reads type, time.{created,completed}, and tokens; build
+// minimal V2 message-shaped objects rather than full SDK message instances.
 type Tok = { input?: number; output?: number; reasoning?: number; cacheRead?: number; cacheWrite?: number }
-const asst = (created: number | undefined, completed: number | undefined, tok?: Tok): Message =>
+const asst = (created: number | undefined, completed: number | undefined, tok?: Tok): SessionMessageInfo =>
   ({
-    role: "assistant",
+    id: `assistant-${created}-${completed}`,
+    type: "assistant",
+    agent: "build",
+    model: { providerID: "test", modelID: "test" },
     time: { created, completed },
+    content: [],
     ...(tok
       ? {
           tokens: {
@@ -33,9 +37,18 @@ const asst = (created: number | undefined, completed: number | undefined, tok?: 
           },
         }
       : {}),
-  }) as unknown as Message
-const user = (created: number | undefined): Message =>
-  ({ role: "user", time: { created } }) as unknown as Message
+  }) as unknown as SessionMessageInfo
+const user = (created: number | undefined): SessionMessageInfo =>
+  ({ id: `user-${created}`, type: "user", time: { created }, text: "" }) as unknown as SessionMessageInfo
+const idle = (created: number): SessionMessageInfo =>
+  ({ id: `idle-${created}`, type: "idle", time: { created }, outcome: "succeeded" }) as unknown as SessionMessageInfo
+const modelSwitch = (created: number): SessionMessageInfo =>
+  ({
+    id: `model-${created}`,
+    type: "model-switched",
+    time: { created },
+    model: { providerID: "test", modelID: "test" },
+  }) as unknown as SessionMessageInfo
 
 // All fields on, with optional per-test overrides — robust to future fields.
 const fields = (overrides: Partial<Fields> = {}): Fields => ({ ...DEFAULT_FIELDS, ...overrides })
@@ -77,6 +90,19 @@ describe("computeTiming", () => {
     expect(t.turns).toBe(1)
     expect(t.apiMs).toBe(1000)
     expect(t.wallMs).toBe(9000) // 10000 - 1000
+  })
+
+  test("control records do not inflate turns or extend wall-clock", () => {
+    const t = computeTiming([user(1000), asst(2000, 5000), idle(10_000), modelSwitch(20_000)])
+    expect(t.turns).toBe(1)
+    expect(t.apiMs).toBe(3000)
+    expect(t.wallMs).toBe(4000)
+  })
+
+  test("timestamps before the Unix epoch still produce a correct wall span", () => {
+    const t = computeTiming([user(-10_000), asst(-5000, -1000)])
+    expect(t.wallMs).toBe(9000)
+    expect(t.apiMs).toBe(4000)
   })
 
   test("apiPct is clamped to 100 when summed turns overlap the wall span", () => {
